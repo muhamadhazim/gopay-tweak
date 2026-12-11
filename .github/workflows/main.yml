@@ -79,6 +79,7 @@ jobs:
             -DLC_PASTEBOARD_MODE=1 \
             -DLC_TRACE_WEB=0 \
             -DLC_TRACE_AUTH=0 \
+            -DLC_TRACE_SESSION=0 \
             -o /tmp/LCIsolator-smoke.dylib \
             LCIsolator.m \
             fishhook-src/fishhook.c
