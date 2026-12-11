@@ -13,11 +13,13 @@
 #import <unistd.h>
 #import <string.h>
 #import <errno.h>
-#import <stdatomic.h>
+#include <stdatomic.h>
+#include <sys/time.h>
+#include <time.h>
 #import "fishhook.h"
 
 // ============================================================================
-// LCIsolator v11 — Deep Container Isolation untuk GoPay v2.23.1 di LiveContainer
+// LCIsolator v11.1 — Deep Container Isolation untuk GoPay v2.23.1 di LiveContainer
 // Disusun dari audit REA + 99 biner Mach-O + Dart AOT + 8 JS bridge + runtime log.
 // Saklar bisecting: bisa dioverride via -DLC_...=0/1/2/3 saat compile.
 // ============================================================================
@@ -62,6 +64,9 @@
 #endif
 #ifndef LC_TRACE_AUTH
 #define LC_TRACE_AUTH               1   // Log diagnostik LAContext (dengan throttle/dedup anti-spam) & status izin
+#endif
+#ifndef LC_TRACE_SESSION
+#define LC_TRACE_SESSION            1   // Log diagnostik sesi aman (login_sdk, keberadaan key prefs, HTTP status auth — tanpa nilai token)
 #endif
 
 // Access group default = group PERTAMA di entitlement GoPay (tanpa prefix Team ID).
@@ -108,7 +113,15 @@ static void LCLog(NSString *fmt, ...) {
             openOrRefreshLogFileLocked(NO);
         }
         if (gLogFD >= 0) {
-            NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            struct tm tmBuf;
+            gmtime_r(&tv.tv_sec, &tmBuf);
+            char ts[40];
+            snprintf(ts, sizeof(ts), "%04d-%02d-%02d %02d:%02d:%02d.%03d +0000",
+                     tmBuf.tm_year + 1900, tmBuf.tm_mon + 1, tmBuf.tm_mday,
+                     tmBuf.tm_hour, tmBuf.tm_min, tmBuf.tm_sec, (int)(tv.tv_usec / 1000));
+            NSString *line = [NSString stringWithFormat:@"%s %@\n", ts, msg];
             const char *c = line.UTF8String;
             if (c) (void)write(gLogFD, c, strlen(c));
         }
@@ -470,8 +483,18 @@ static int detectStandardPersistentDomainMode(void) {
     return gStdDomainMode;
 }
 
+// FIX v11.1: Saat LiveContainer sudah mengikat domain bundleID utama ke guest container (mode == 1),
+// pertahankan simetri antara standardUserDefaults, initWithSuiteName:bid, persistentDomainForName:bid,
+// dan set/removePersistentDomain:forName:bid agar tidak split-brain (com.go-jek.gopay vs lc.<cid>.app).
+// Semua domain lain (App Group, suite SDK) dan mode != 1 TETAP 100% di-scope ke lc.<cid>.*!
+static BOOL shouldScopeUserDefaultsDomain(NSString *name) {
+    if (isSystemOrAlreadyScopedDomain(name)) return NO;
+    if (isMainBundleID(name) && detectStandardPersistentDomainMode() == 1) return NO;
+    return YES;
+}
+
 static id my_udInitWithSuiteName(id self, SEL _cmd, NSString *suiteName) {
-    if (tInPrefs || tInInternalIO || !shouldScopeDomain(suiteName, YES)) {
+    if (tInPrefs || tInInternalIO || !shouldScopeUserDefaultsDomain(suiteName)) {
         return orig_udInitWithSuiteName(self, _cmd, suiteName);
     }
     tInPrefs = YES;
@@ -482,7 +505,7 @@ static id my_udInitWithSuiteName(id self, SEL _cmd, NSString *suiteName) {
 }
 
 static void my_udAddSuite(id self, SEL _cmd, NSString *suiteName) {
-    if (tInPrefs || tInInternalIO || !shouldScopeDomain(suiteName, YES)) {
+    if (tInPrefs || tInInternalIO || !shouldScopeUserDefaultsDomain(suiteName)) {
         orig_udAddSuite(self, _cmd, suiteName);
         return;
     }
@@ -492,7 +515,7 @@ static void my_udAddSuite(id self, SEL _cmd, NSString *suiteName) {
 }
 
 static void my_udRemoveSuite(id self, SEL _cmd, NSString *suiteName) {
-    if (tInPrefs || tInInternalIO || !shouldScopeDomain(suiteName, YES)) {
+    if (tInPrefs || tInInternalIO || !shouldScopeUserDefaultsDomain(suiteName)) {
         orig_udRemoveSuite(self, _cmd, suiteName);
         return;
     }
@@ -511,7 +534,16 @@ static NSDictionary *my_udPersistentDomain(id self, SEL _cmd, NSString *domainNa
     if (isMainBundleID(domainName)) {
         int mode = detectStandardPersistentDomainMode();
         if (mode == 1) {
-            return orig_udPersistentDomain(self, _cmd, domainName);
+            NSDictionary *guestDom = orig_udPersistentDomain(self, _cmd, domainName);
+            tInPrefs = YES;
+            NSDictionary *legacyScoped = orig_udPersistentDomain(self, _cmd, scopedDomain(domainName));
+            tInPrefs = NO;
+            if (!legacyScoped.count) {
+                return guestDom;
+            }
+            NSMutableDictionary *merged = [NSMutableDictionary dictionaryWithDictionary:legacyScoped];
+            if (guestDom.count) [merged addEntriesFromDictionary:guestDom];
+            return merged.count ? [merged copy] : nil;
         }
         // LiveContainer mengisolasi standardUserDefaults via suite/file terpisah (mis. LCDataUUID),
         // sehingga persistentDomainForName:bid mengarah ke host -> gabungkan backing guest + scoped!
@@ -529,7 +561,7 @@ static NSDictionary *my_udPersistentDomain(id self, SEL _cmd, NSString *domainNa
         tInPrefs = NO;
         return merged.count ? [merged copy] : nil;
     }
-    if (!shouldScopeDomain(domainName, YES)) {
+    if (!shouldScopeUserDefaultsDomain(domainName)) {
         return orig_udPersistentDomain(self, _cmd, domainName);
     }
     tInPrefs = YES;
@@ -539,7 +571,7 @@ static NSDictionary *my_udPersistentDomain(id self, SEL _cmd, NSString *domainNa
 }
 
 static void my_udSetPersistentDomain(id self, SEL _cmd, NSDictionary *domain, NSString *domainName) {
-    if (tInPrefs || tInInternalIO || !shouldScopeDomain(domainName, YES)) {
+    if (tInPrefs || tInInternalIO || !shouldScopeUserDefaultsDomain(domainName)) {
         orig_udSetPersistentDomain(self, _cmd, domain, domainName);
         return;
     }
@@ -549,7 +581,7 @@ static void my_udSetPersistentDomain(id self, SEL _cmd, NSDictionary *domain, NS
 }
 
 static void my_udRemovePersistentDomain(id self, SEL _cmd, NSString *domainName) {
-    if (tInPrefs || tInInternalIO || !shouldScopeDomain(domainName, YES)) {
+    if (tInPrefs || tInInternalIO || !shouldScopeUserDefaultsDomain(domainName)) {
         orig_udRemovePersistentDomain(self, _cmd, domainName);
         return;
     }
@@ -3187,6 +3219,164 @@ static void logPermissionStatusOnce(void) {
 }
 #endif
 
+#pragma mark - 10. Safe Zero-Secret Session Diagnostic Trace (login_sdk + Prefs Presence + Auth HTTP Status)
+
+#if LC_TRACE_SESSION
+static NSObject *gSessLogLock;
+static NSString *gLastSessPrefsSig;
+
+// A. login_sdk method channel trace (nama method saja, TANPA argumen / token).
+static void (*orig_loginSdkHandle)(id, SEL, id, id);
+static void my_loginSdkHandle(id self, SEL _cmd, id call, id result) {
+    NSString *methodName = nil;
+    if (call) {
+        SEL mSel = NSSelectorFromString(@"method");
+        if ([call respondsToSelector:mSel]) {
+            id val = ((id (*)(id, SEL))objc_msgSend)(call, mSel);
+            if ([val isKindOfClass:[NSString class]]) methodName = val;
+        }
+    }
+    LCLog(@"[session] login_sdk method=%@", methodName ?: @"?");
+    orig_loginSdkHandle(self, _cmd, call, result);
+}
+
+// B. NSUserDefaults auth-key presence snapshot (hanya nama key + tipe/panjang, BUKAN isi nilai).
+static void logSessionPrefsSnapshot(NSString *stage, BOOL onlyIfChanged) {
+    NSString *bid = [NSBundle mainBundle].bundleIdentifier;
+    NSDictionary *dom = bid.length
+        ? [[NSUserDefaults standardUserDefaults] persistentDomainForName:bid]
+        : nil;
+
+    __block NSUInteger flutterCount = 0;
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    NSArray<NSString *> *markers = @[
+        @"login", @"token", @"auth", @"session", @"first_launch", @"logged", @"user_id"
+    ];
+
+    [dom enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+        (void)stop;
+        if (![k isKindOfClass:[NSString class]]) return;
+        NSString *ks = (NSString *)k;
+        if ([ks hasPrefix:@"flutter."]) flutterCount++;
+        NSString *lower = ks.lowercaseString;
+        BOOL match = NO;
+        for (NSString *m in markers) {
+            if ([lower containsString:m]) { match = YES; break; }
+        }
+        if (!match) return;
+
+        NSString *t = nil;
+        if ([v isKindOfClass:[NSString class]]) {
+            t = [NSString stringWithFormat:@"str:len=%lu", (unsigned long)[(NSString *)v length]];
+        } else if ([v isKindOfClass:[NSData class]]) {
+            t = [NSString stringWithFormat:@"data:len=%lu", (unsigned long)[(NSData *)v length]];
+        } else if ([v isKindOfClass:[NSNumber class]]) {
+            t = @"num";
+        } else {
+            t = NSStringFromClass([v class]) ?: @"?";
+        }
+        [items addObject:[NSString stringWithFormat:@"%@(%@)", ks, t]];
+    }];
+
+    [items sortUsingSelector:@selector(compare:)];
+    NSString *summary = [items componentsJoinedByString:@", "];
+    NSString *sig = [NSString stringWithFormat:@"total=%lu flutter=%lu keys=[%@]",
+                     (unsigned long)dom.count, (unsigned long)flutterCount, summary];
+
+    if (onlyIfChanged) {
+        @synchronized (gSessLogLock) {
+            if ([gLastSessPrefsSig isEqualToString:sig]) return;
+            gLastSessPrefsSig = [sig copy];
+        }
+    } else {
+        @synchronized (gSessLogLock) {
+            gLastSessPrefsSig = [sig copy];
+        }
+    }
+    LCLog(@"[session] prefs(%@) %@", stage, sig);
+}
+
+// C. Auth/Login NSURLSession HTTP status trace (tanpa header, query string, maupun body).
+static BOOL isAuthTraceURL(NSURL *u) {
+    NSString *path = u.path;
+    if (!path.length) return NO;
+    NSString *lower = path.lowercaseString;
+    NSArray<NSString *> *markers = @[
+        @"/login", @"/token", @"/auth", @"/oauth",
+        @"/session", @"/logout", @"/sso", @"validate-accesstoken"
+    ];
+    for (NSString *m in markers) {
+        if ([lower containsString:m]) return YES;
+    }
+    return NO;
+}
+
+static NSURLSessionDataTask *(*orig_sessDataTaskWithReqHandler)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
+static NSURLSessionDataTask *my_sessDataTaskWithReqHandler(id self, SEL _cmd, NSURLRequest *req,
+                                                           void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    if (handler && isAuthTraceURL(req.URL)) {
+        NSString *m = req.HTTPMethod ?: @"GET";
+        NSString *scheme = req.URL.scheme ?: @"-";
+        NSString *host = req.URL.host ?: @"-";
+        NSString *path = req.URL.path ?: @"";
+        void (^origHandler)(NSData *, NSURLResponse *, NSError *) = [handler copy];
+        void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                ? ((NSHTTPURLResponse *)response).statusCode
+                : -1;
+            LCLog(@"[session] http %@ %@://%@%@ -> status=%ld err=%ld",
+                  m, scheme, host, path, (long)status, (long)(error ? error.code : 0));
+            origHandler(data, response, error);
+        };
+        return orig_sessDataTaskWithReqHandler(self, _cmd, req, wrapped);
+    }
+    return orig_sessDataTaskWithReqHandler(self, _cmd, req, handler);
+}
+
+static NSURLSessionDataTask *(*orig_sessDataTaskWithReq)(id, SEL, NSURLRequest *);
+static NSURLSessionDataTask *my_sessDataTaskWithReq(id self, SEL _cmd, NSURLRequest *req) {
+    if (isAuthTraceURL(req.URL)) {
+        LCLog(@"[session] http-delegate %@ %@://%@%@",
+              req.HTTPMethod ?: @"GET", req.URL.scheme ?: @"-", req.URL.host ?: @"-", req.URL.path ?: @"");
+    }
+    return orig_sessDataTaskWithReq(self, _cmd, req);
+}
+
+static void installSessionTraceIfLoaded(void) {
+    static BOOL loginHookDone = NO;
+    if (!loginHookDone) {
+        Class loginCls = NSClassFromString(@"_TtC9login_sdk23SwiftGotoLoginSdkPlugin");
+        if (loginCls) {
+            hookInstanceMethod(loginCls, NSSelectorFromString(@"handleMethodCall:result:"),
+                               (IMP)my_loginSdkHandle, (IMP *)&orig_loginSdkHandle);
+            loginHookDone = YES;
+        }
+    }
+
+    static BOOL sessNetHookDone = NO;
+    if (!sessNetHookDone) {
+        Class baseCls = [NSURLSession class];
+        Class concrete = [NSURLSession sharedSession].class ?: baseCls;
+
+        SEL hSel = @selector(dataTaskWithRequest:completionHandler:);
+        Method baseHM = class_getInstanceMethod(baseCls, hSel);
+        Method concHM = class_getInstanceMethod(concrete, hSel);
+        Class hTarget = (concHM && baseHM && method_getImplementation(concHM) != method_getImplementation(baseHM))
+            ? concrete : baseCls;
+        hookInstanceMethod(hTarget, hSel, (IMP)my_sessDataTaskWithReqHandler, (IMP *)&orig_sessDataTaskWithReqHandler);
+
+        SEL dSel = @selector(dataTaskWithRequest:);
+        Method baseDM = class_getInstanceMethod(baseCls, dSel);
+        Method concDM = class_getInstanceMethod(concrete, dSel);
+        Class dTarget = (concDM && baseDM && method_getImplementation(concDM) != method_getImplementation(baseDM))
+            ? concrete : baseCls;
+        hookInstanceMethod(dTarget, dSel, (IMP)my_sessDataTaskWithReq, (IMP *)&orig_sessDataTaskWithReq);
+
+        sessNetHookDone = YES;
+    }
+}
+#endif
+
 #pragma mark - Diagnostik Image Loading & Deferred Hooks
 
 static void logLoadedKeyFrameworksOnce(void) {
@@ -3248,6 +3438,9 @@ static void installDeferredHooks(void) {
     installAuthTraceIfLoaded();
     logPermissionStatusOnce();
 #endif
+#if LC_TRACE_SESSION
+    installSessionTraceIfLoaded();
+#endif
 }
 
 #pragma mark - Init
@@ -3275,8 +3468,11 @@ static void lc_init(void) {
 #if LC_TRACE_AUTH
     gAuthLogLock = [NSObject new];
 #endif
+#if LC_TRACE_SESSION
+    gSessLogLock = [NSObject new];
+#endif
 
-    LCLog(@"=== init v11 home=%@ pbMode=%d", NSHomeDirectory(), LC_PASTEBOARD_MODE);
+    LCLog(@"=== init v11.1 home=%@ pbMode=%d", NSHomeDirectory(), LC_PASTEBOARD_MODE);
 
 #if LC_CRASH_LOG
     gPrevUncaughtHandler = NSGetUncaughtExceptionHandler();
@@ -3466,6 +3662,9 @@ static void lc_init(void) {
         LCLog(@"DidFinishLaunching container=%@ home=%@", getContainerID(), NSHomeDirectory());
         installDeferredHooks();
         logLoadedKeyFrameworksOnce();
+#if LC_TRACE_SESSION
+        logSessionPrefsSnapshot(@"launch", NO);
+#endif
     }];
 #if LC_PASTEBOARD_MODE > 0
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -3506,6 +3705,44 @@ static void lc_init(void) {
         persistIsolatedCookiesNow();
     }];
 #endif
+#if LC_ISOLATE_PREFS || LC_TRACE_SESSION
+    [nc addObserverForName:UIApplicationWillResignActiveNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+#if LC_ISOLATE_PREFS
+        [[NSUserDefaults standardUserDefaults] synchronize];
+#endif
+#if LC_TRACE_SESSION
+        logSessionPrefsSnapshot(@"resign", YES);
+#endif
+    }];
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+#if LC_ISOLATE_PREFS
+        [[NSUserDefaults standardUserDefaults] synchronize];
+#endif
+#if LC_TRACE_SESSION
+        logSessionPrefsSnapshot(@"bg", YES);
+#endif
+    }];
+    [nc addObserverForName:UIApplicationWillTerminateNotification
+                    object:nil
+                     queue:nil
+                usingBlock:^(NSNotification *n) {
+        (void)n;
+#if LC_ISOLATE_PREFS
+        [[NSUserDefaults standardUserDefaults] synchronize];
+#endif
+#if LC_TRACE_SESSION
+        logSessionPrefsSnapshot(@"term", YES);
+#endif
+    }];
+#endif
 
-    LCLog(@"=== init v11 selesai");
+    LCLog(@"=== init v11.1 selesai");
 }
